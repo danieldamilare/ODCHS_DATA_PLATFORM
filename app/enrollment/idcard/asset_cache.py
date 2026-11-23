@@ -18,7 +18,6 @@ CACHEABLE_DOMAINS = (
 CACHEABLE_RESOURCE_TYPES = {"stylesheet", "font", "image", "script"}
 ABORT_SCRIPTS = True
 
-_locks: "defaultdict[str, asyncio.Lock]" = defaultdict(asyncio.Lock)
 
 _memory_cache: "dict[str, tuple[bytes, str]]" = {}
 
@@ -93,6 +92,8 @@ async def setup_asset_caching(context, client: httpx.AsyncClient) -> None:
     subsequent cards -- and subsequent runs -- don't refetch them.
     """
 
+    locks: "defaultdict[str, asyncio.Lock]" = defaultdict(asyncio.Lock)
+
     async def handle_route(route):
         request = route.request
         url = request.url
@@ -130,7 +131,7 @@ async def setup_asset_caching(context, client: httpx.AsyncClient) -> None:
             )
             return
 
-        async with _locks[url]:
+        async with locks[url]:
             cached = _memory_cache.get(url)
             if cached is not None:
                 body, content_type = cached
@@ -156,8 +157,8 @@ async def setup_asset_caching(context, client: httpx.AsyncClient) -> None:
                     content_type = resp.headers.get(
                         "content-type", _content_type_for(cache_path)
                     )
-                    await _write_file_atomic(cache_path, resp.content)
                     await _write_content_type(cache_path, content_type)
+                    await _write_file_atomic(cache_path, resp.content)
                     _memory_cache[url] = (resp.content, content_type)
                     await route.fulfill(
                         status=200,
@@ -167,6 +168,9 @@ async def setup_asset_caching(context, client: httpx.AsyncClient) -> None:
                 else:
                     await route.continue_()
             except Exception:
-                await route.continue_()
+                try:
+                    await route.continue_()
+                except:
+                    pass
 
     await context.route("**/*", handle_route)

@@ -17,7 +17,6 @@ BHCPF_QR_CODE_URL = (
 )
 
 _QR_CACHE: str | None = None
-_QR_CACHE_LOCK = asyncio.Lock()
 
 
 @dataclass
@@ -42,10 +41,15 @@ class IdCardGenerator:
         self.qr_code_path = qr_code_path or QR_CODE_PATH
         self.qr_code_url = qr_code_url or BHCPF_QR_CODE_URL
 
-    async def fetch_qr_code_asset(self, client: httpx.AsyncClient) -> str:
+    async def fetch_qr_code_asset(
+        self, client: httpx.AsyncClient, lock: asyncio.Lock
+    ) -> str:
         global _QR_CACHE
 
-        async with _QR_CACHE_LOCK:
+        if _QR_CACHE is not None:
+            return _QR_CACHE
+
+        async with lock:
             if _QR_CACHE is not None:
                 return _QR_CACHE
             if os.path.exists(self.qr_code_path):
@@ -111,9 +115,10 @@ class IdCardGenerator:
         client: httpx.AsyncClient,
         path: str,
         enrollee_data: Dict[str, Any],
+        lock: asyncio.Lock,
     ) -> str:
         photo_b64 = enrollee_data["passport_b64"]
-        qr_b64 = await self.fetch_qr_code_asset(client)
+        qr_b64 = await self.fetch_qr_code_asset(client, lock)
 
         await page.evaluate(
             """(data) => {
@@ -169,6 +174,7 @@ class IdCardGenerator:
         self, params: List[Tuple[str, Dict[str, Any]]], callback: Optional[Callable]
     ) -> List[str]:
         sem = asyncio.Semaphore(self.concurrency)
+        qr_lock = asyncio.Lock()
         errors: List[Tuple[str, Exception]] = []
         results: List[str | None] = [None] * len(params)
 
@@ -203,10 +209,7 @@ class IdCardGenerator:
                                 success = False
                                 try:
                                     results[index] = await self._create_id_card(
-                                        page,
-                                        client,
-                                        path,
-                                        data,
+                                        page, client, path, data, qr_lock
                                     )
                                     success = True
                                 except Exception as e:
