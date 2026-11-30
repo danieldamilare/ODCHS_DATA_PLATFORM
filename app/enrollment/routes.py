@@ -91,10 +91,11 @@ def batch_post():
             409,
         )
 
-    if result.status == "save_failed" or result.status == "empty_zip":
+    if result.status in ("save_failed", "invalid_file", "unsupported_format"):
         msg = {
             "save_failed": "Failed to save uploaded file. Please try again or contact Administrator",
-            "empty_zip": "Zip file does not contain any image object. Nothing to process",
+            "invalid_file": "Uploaded file is not valid",
+            "unsupported_format": "File format is not uspported"
         }
         return (
             jsonify({"success": False, "msg": msg[result.status]}),
@@ -210,8 +211,9 @@ def get_batch_progress_stream(batch_id: str):
     @stream_with_context
     def generate():
         nonlocal batch
-        if batch.status == BatchStatus.DONE:
-            yield ("event: complete\n" f"data: {json.dumps(batch.to_dict())}\n\n")
+        if batch.status == BatchStatus.DONE or batch.status == BatchStatus.FAILED:
+            event = "complete" if batch.status == BatchStatus.DONE else "failed"
+            yield (f"event: {event}\n" f"data: {json.dumps(batch.to_dict())}\n\n")
             return
 
         subscriber = kv.pubsub(ignore_subscribe_messages=True)
@@ -223,11 +225,13 @@ def get_batch_progress_stream(batch_id: str):
 
             progress = kv.hgetall(job_key)
 
-            if progress.get("status") == "done":
+            status = str(progress.get("status")).lower()
+            if  status in ("done", "failed"):
                 batch = db.session.execute(
                     sa.select(Batch).where(Batch.id == batch.id)
                 ).scalar()
-                yield ("event: complete\n" f"data: {json.dumps(batch.to_dict())}\n\n")
+                event = "complete" if status == "done" else "failed"
+                yield (f"event: {event}\n" f"data: {json.dumps(batch.to_dict())}\n\n")
                 return
 
             yield ("event: status\n" f"data: {json.dumps(progress)}\n\n")
@@ -252,11 +256,14 @@ def get_batch_progress_stream(batch_id: str):
             db.session.remove()
 
             progress = kv.hgetall(job_key)
-            if progress.get("status") == "done":
+            status = str(progress.get("status")).lower()
+            if status in ("done", "failed"):
                 batch = db.session.execute(
                     sa.select(Batch).where(Batch.id == batch.id)
                 ).scalar()
-                yield ("event: complete\n" f"data: {json.dumps(batch.to_dict())}\n\n")
+
+                event = "complete" if status == "done" else "failed"
+                yield (f"event: {event}\n" f"data: {json.dumps(batch.to_dict())}\n\n")
                 return
 
             while True:
@@ -273,15 +280,17 @@ def get_batch_progress_stream(batch_id: str):
                     payload = dict(json.loads(message["data"]))
                 except Exception:
                     continue
-                event_type = payload.pop("type", "status")
-                if (
-                    event_type == "status" and payload.get("status") == "done"
-                ) or event_type == "done":
+                event_type = str(payload.pop("type", "status")).lower()
+                status = (str(payload.get("status")).lower() 
+                                   if event_type == "status" else event_type)
+                    
+                if status in ("failed", "done"):
                     batch = db.session.execute(
                         sa.select(Batch).where(Batch.id == batch.id)
                     ).scalar()
+                    event = "complete" if status == "done" else "failed"
                     yield (
-                        "event: complete\n" f"data: {json.dumps(batch.to_dict())}\n\n"
+                        f"event: {event}\n" f"data: {json.dumps(batch.to_dict())}\n\n"
                     )
                     break
                 yield f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"

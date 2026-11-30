@@ -3,7 +3,7 @@ from app.enrollment.models import Form, Batch, FormStatus, BatchStatus
 from flask import current_app
 from app.enrollment.utils import compute_hash, is_image_extension
 from app.enrollment.dataloader import get_loader
-from app.enrollment.tasks import extract_zip_for_processing, start_id_card_generate_job
+from app.enrollment.tasks import extract_for_processing, start_id_card_generate_job
 from app.enrollment.keys import EnrollmentKeys, EnrollmentIdCardKeys
 from werkzeug.datastructures import FileStorage
 from app import kv
@@ -17,11 +17,15 @@ import zipfile
 from datetime import datetime
 from stream_zip import stream_zip, ZIP_32
 from collections.abc import Iterable
+from pathlib import Path
+from app.enrollment.extractors import extractors
 
 
 @dataclass
 class BatchJobResult:
-    status: Literal["created", "duplicate", "save_failed", "empty_zip"]
+    status: Literal[
+        "created", "duplicate", "save_failed", "invalid_file", "unsupported_format"
+    ]
     batch: Optional[Batch] = None
 
 
@@ -48,9 +52,17 @@ class BatchIdCardDownloadResult:
 
 
 class BatchServices:
+
     def create_job(
         self, lga_no, ward_no, facility_no, file: FileStorage, name
     ) -> BatchJobResult:
+        if not file or not file.filename:
+            return BatchJobResult(status="invalid_file")
+
+        ext = Path(file.filename).suffix.lower()
+        if not extractors.is_supported(file.filename):
+            return BatchJobResult(status="unsupported_format")
+
         loader = get_loader()
         file_hash = compute_hash(file)
         batch = db.session.scalar(sa.select(Batch).where(Batch.zip_hash == file_hash))
@@ -61,19 +73,9 @@ class BatchServices:
         batch_id = str(uuid.uuid4())
         form_base_folder = current_app.config["FORM_PATH"]
         os.makedirs(form_base_folder, exist_ok=True)
-        images = []
-        file.stream.seek(0)
-        with zipfile.ZipFile(file.stream) as zf:
-            images = [
-                f
-                for f in zf.infolist()
-                if not f.is_dir() and is_image_extension(f.filename)
-            ]
-        if not images:
-            return BatchJobResult(status="empty_zip")
 
         file.seek(0)
-        path = os.path.join(form_base_folder, f"{batch_id}.zip")
+        path = os.path.join(form_base_folder, f"{batch_id}{ext}")
         passport_path = os.path.join(current_app.config["PASSPORT_PATH"], batch_id)
 
         try:
@@ -92,7 +94,7 @@ class BatchServices:
             name=name,
             facility_no=facility_no,
             zip_hash=file_hash,
-            total=len(images),
+            total=0,
         )
 
         db.session.add(batch)
@@ -100,7 +102,8 @@ class BatchServices:
             db.session.commit()
         except sa.exc.IntegrityError:
             db.session.rollback()
-            os.remove(path)
+            if os.path.exists(path):
+                os.remove(path)
             existing = db.session.scalar(
                 sa.select(Batch).where(Batch.zip_hash == file_hash)
             )
@@ -110,12 +113,12 @@ class BatchServices:
             EnrollmentKeys.get_job_key(batch.uuid),
             mapping={
                 "status": "extracting",
-                "total": len(images),
+                "total": 0,
                 "done": 0,
-                "remaining": len(images),
+                "remaining": 0,
             },
         )
-        extract_zip_for_processing.delay(path, batch_id)
+        extract_for_processing.delay(path, batch_id)
         return BatchJobResult(status="created", batch=batch)
 
     def get_breakdown_stat(self, batch_id: str) -> Dict:

@@ -1,5 +1,8 @@
 import cv2
 import os
+import threading
+
+_thread_local = threading.local()
 
 
 YUNET_MODEL_PATH = os.path.join(
@@ -77,6 +80,20 @@ def generate_crop_dimension_from_face(face_area, scale_factor, margin, h_img, w_
     return {"x1": x1, "x2": x2, "y1": y1, "y2": y2}
 
 
+def _get_yunet_detector():
+    detector = getattr(_thread_local, "detector", None)
+    if detector is None:
+        detector = cv2.FaceDetectorYN.create(
+            model=YUNET_MODEL_PATH,
+            config="",
+            input_size=(0, 0),
+            score_threshold=0.40,
+            nms_threshold=0.20,
+        )
+        _thread_local.detector = detector
+    return detector
+
+
 def process_form_orientation_and_crop(img_path_or_matrix, margin=0.27, logger=None):
     print("About to start reading image")
 
@@ -85,30 +102,34 @@ def process_form_orientation_and_crop(img_path_or_matrix, margin=0.27, logger=No
     h_img, w_img = img.shape[:2]
 
     wrong_dimension = w_img > h_img
+    detector = _get_yunet_detector()
+
+    img_low, scale_factor = downscale_image(img)
+    print("downscaled image")
 
     img_approx = []  # guilty until proven innocent
     if wrong_dimension:
-        img_approx.append(cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE))
-        img_approx.append(cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE))
+        img_approx.append(
+            (cv2.ROTATE_90_CLOCKWISE, cv2.rotate(img_low, cv2.ROTATE_90_CLOCKWISE))
+        )
+        img_approx.append(
+            (
+                cv2.ROTATE_90_COUNTERCLOCKWISE,
+                cv2.rotate(img_low, cv2.ROTATE_90_COUNTERCLOCKWISE),
+            )
+        )
     else:
-        img_approx.append(img)
-        img_approx.append(cv2.rotate(img, cv2.ROTATE_180))
+        img_approx.append((None, img_low))
+        img_approx.append((cv2.ROTATE_180, cv2.rotate(img_low, cv2.ROTATE_180)))
 
-    detector = cv2.FaceDetectorYN.create(
-        model=YUNET_MODEL_PATH,
-        config="",
-        input_size=(0, 0),
-        score_threshold=0.40,
-        nms_threshold=0.20,
-    )
-
-    for img in img_approx:
-
-        img_low_res, scale_factor = downscale_image(img)
-        print("downscaled image")
+    for rot, img_low_res in img_approx:
         h_low, w_low = img_low_res.shape[:2]
         detector.setInputSize((w_low, h_low))
-        h, w = img.shape[:2]
+        h, w = (
+            (w_img, h_img)
+            if rot in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            else (h_img, w_img)
+        )
         try:
             _, faces = detector.detect(img_low_res)
 
@@ -119,7 +140,12 @@ def process_form_orientation_and_crop(img_path_or_matrix, margin=0.27, logger=No
                 face_area, scale_factor, margin, h, w
             )
             if (result["y2"] + result["y1"]) / 2 < h * 0.45:
-                return img, result
+                out_img = (
+                    cv2.rotate(original_image, rot)
+                    if rot is not None
+                    else original_image
+                )
+                return out_img, result
         except Exception as e:
             if logger:
                 logger.info(f"Encounter error on image: {e}")

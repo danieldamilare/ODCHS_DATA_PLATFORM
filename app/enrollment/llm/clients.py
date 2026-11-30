@@ -50,7 +50,16 @@ def _is_transient(exc: BaseException) -> bool:
     err_text = str(exc).lower()
     return any(
         s in err_text
-        for s in ("ssl", "eof", "503", "unavailable", "timeout", "connection")
+        for s in (
+            "ssl",
+            "eof",
+            "503",
+            "unavailable",
+            "timeout",
+            "connection",
+            "disconnected",
+            "reset",
+        )
     )
 
 
@@ -89,16 +98,22 @@ def _call_gemini(image_path: str) -> OCRResponse:
         candidate_count=1,
         response_mime_type="application/json",
         response_schema=OCRResponse,
+        media_resolution="MEDIA_RESOLUTION_HIGH",
     )
 
-    with Image.open(image_path) as img:
-        t0 = perf_counter()
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=[img, "Extract data from the image"],
-            config=config,
-        )
-        print(f"Gemini call took {perf_counter() - t0:.3f}s")
+    with open(image_path, "rb") as f:
+        image_bytes = f.read()
+
+    t0 = perf_counter()
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=[
+            types.Part.from_bytes(data=image_bytes, mime_type="image/webp"),
+            "Extract data from the image",
+        ],
+        config=config,
+    )
+    print(f"Gemini call took {perf_counter() - t0:.3f}s")
 
     if not response.text:
         raise LLMExtractionFailed("Empty response text from Gemini")
@@ -115,16 +130,11 @@ def gemini_client(image_path: str) -> OCRResponse:
     try:
         return _call_gemini(image_path)
     except Exception as e:
-        err_text = str(e).lower()
-
-        if any(
-            s in err_text
-            for s in ("ssl", "eof", "503", "unavailable", "timeout", "connection")
-        ):
+        if _is_transient(e):
             kv.setex(GEMINI_CIRCUIT, CIRCUIT_BREAKER_SECONDS, "Server error")
             raise ServerConnectionError(f"Gemini server is unstable: {e}") from e
 
-        if "429" in err_text or "quota" in err_text or "rate limit" in err_text:
+        if _is_rate_limited(e):
             raise RateLimitExceeded(f"Rate limited after retries: {e}") from e
 
         print("Gemini extraction failed: ", e, traceback.format_exc())

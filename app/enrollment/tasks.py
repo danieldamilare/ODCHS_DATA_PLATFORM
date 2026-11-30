@@ -13,12 +13,14 @@ from app.enrollment.image_processing import (
     is_image_too_blurry,
     read_image,
     process_form_orientation_and_crop,
+    downscale_image,
 )
 from app.enrollment.utils import is_image_extension
 from app.enrollment.models import Form, FormStatus, BatchStatus, Batch
 from app.enrollment.normalization import normalize_form_object
 from app.enrollment.his_client import HISClient
 from app.enrollment.idcard.generator import IdCardGenerator, ProgressEvent
+from app.enrollment.extractors import UnsupportedFormatError, extractors
 
 from flask import current_app
 from app.enrollment.llm.clients import (
@@ -34,8 +36,21 @@ from datetime import datetime
 from dataclasses import asdict
 
 
+def mark_batch_failed(batch_id: str, msg: str):
+    kv_batch_name = EnrollmentKeys.get_job_key(batch_id)
+    channel = EnrollmentKeys.get_job_channel(batch_id)
+
+    db.session.rollback()
+    kv.hset(kv_batch_name, mapping={"status": "FAILED", "msg": msg})
+    db.session.execute(
+        sa.update(Batch).where(Batch.uuid == batch_id).values(status=BatchStatus.FAILED)
+    )
+    db.session.commit()
+    kv.publish(channel, json.dumps({"type": "status", "status": "FAILED", "msg": msg}))
+
+
 @celery_app.task(ignore_result=True)
-def extract_zip_for_processing(path: str, batch_id: str):
+def extract_for_processing(path: str, batch_id: str):
     kv_batch_name = EnrollmentKeys.get_job_key(batch_id)
     channel = EnrollmentKeys.get_job_channel(batch_id)
 
@@ -45,65 +60,55 @@ def extract_zip_for_processing(path: str, batch_id: str):
         kv.hset(kv_batch_name, mapping={"status": "FAILED", "msg": "Batch not found"})
         return
 
-    if not os.path.exists(path):
-        kv.hset(
-            kv_batch_name, mapping={"status": "FAILED", "msg": "File does not exist"}
-        )
-        db.session.execute(
-            sa.update(Batch)
-            .where(Batch.uuid == batch_id)
-            .values(status=BatchStatus.FAILED)
-        )
-        db.session.commit()
-        return
-
     try:
         folder = os.path.join(current_app.config["BASE_DIR"], "forms", str(batch_id))
         os.makedirs(folder, exist_ok=True)
 
+        res = extractors.extract(path, folder)
+        batch_total = len(res)
         form_uuids = []
 
-        with zipfile.ZipFile(path) as zf:
-            imglist = [
-                file
-                for file in zf.infolist()
-                if not file.is_dir() and is_image_extension(file.filename)
-            ]
-
-            for idx, m in enumerate(imglist):
-                current_name = m.filename
-                m.filename = secure_filename(current_name)
-
-                zf.extract(current_name, folder)
-
-                form_path = os.path.join(folder, m.filename)
-                new_form = Form(
-                    uuid=str(uuid_tools.uuid4()),
-                    img_path=form_path,
-                    batch_id=batch.id,
-                    sequence=idx + 1,
-                    status=FormStatus.PENDING,
-                )
-                print("Created new form: ", new_form)
-                db.session.add(new_form)
-
-                form_uuids.append(str(new_form.uuid))
+        for idx, form_path in enumerate(res, start=1):
+            new_form = Form(
+                uuid=str(uuid_tools.uuid4()),
+                img_path=form_path,
+                batch_id=batch.id,
+                sequence=idx,
+                status=FormStatus.PENDING,
+            )
+            db.session.add(new_form)
+            form_uuids.append(str(new_form.uuid))
 
         db.session.commit()
         kv.hset(kv_batch_name, mapping={"status": "PROCESSING"})
-        os.remove(path)
 
+        kv.hset(
+            EnrollmentKeys.get_job_key(batch.uuid),
+            mapping={
+                "status": "PROCESSING",
+                "total": len(res),
+                "done": 0,
+                "remaining": len(res),
+            },
+        )
         status = kv.hgetall(kv_batch_name)
         kv.publish(channel, json.dumps({"type": "status", **status}))
 
         job_group = group(process_image_pipeline.s(uuid) for uuid in form_uuids)
         job_group.apply_async()
 
+    except UnsupportedFormatError as e:
+        mark_batch_failed(batch_id, str(e))
+
+    except (FileNotFoundError, NotADirectoryError) as e:
+        mark_batch_failed(batch_id, "Internal storage error")
+        raise
+
     except Exception as e:
         db.session.rollback()
         kv.hset(
             kv_batch_name,
-            mapping={"status": "FAILED", "msg": f"Error extracting zipfile: {str(e)}"},
+            mapping={"status": "FAILED", "msg": f"Unknown internal error occurred"},
         )
         try:
             db.session.execute(
@@ -114,6 +119,10 @@ def extract_zip_for_processing(path: str, batch_id: str):
             db.session.commit()
         except Exception:
             db.session.rollback()
+        raise
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def _finalize_image_processing(batch_name: str, batch_id: str, form: Form):
@@ -163,24 +172,28 @@ def _process_image_pipeline(form: Form, batch: Batch):
 
     t0 = perf_counter()
     correct_form, coords = process_form_orientation_and_crop(image_matrix)
+    correct_form, scale = downscale_image(correct_form, target_width=1700)
+    if scale != 1.0 and coords["x1"] != -1:
+        coords = {k: int(v * scale) for k, v in coords.items()}
+
     print(f"yunet crop and orientation correction: {perf_counter() - t0:.3f}s")
 
     desc, path = tempfile.mkstemp(suffix=".webp")
     os.close(desc)
     cv2.imwrite(path, correct_form, [cv2.IMWRITE_WEBP_QUALITY, 90])
-    
+
     base, _ = os.path.splitext(form.img_path)
     new_img_path = base + ".webp"
-    
+
     os.replace(path, new_img_path)
     old_path = form.img_path
     form.img_path = new_img_path
     form_uuid = form.uuid
 
     batch_info = {
-        'lga_no': batch.lga_no,
-        'ward_no': batch.ward_no,
-        'facility_no': batch.facility_no
+        "lga_no": batch.lga_no,
+        "ward_no": batch.ward_no,
+        "facility_no": batch.facility_no,
     }
 
     db.session.add(form)
@@ -188,7 +201,7 @@ def _process_image_pipeline(form: Form, batch: Batch):
 
     if old_path != new_img_path and os.path.exists(old_path):
         os.remove(old_path)
-        
+
     db.session.remove()
 
     t0 = perf_counter()
@@ -306,7 +319,6 @@ def generate_id_card(result, batch_id):
             kv.sadd(kv_batch_id_name, event.path)
         else:
             failed = int(kv.hincrby(kv_batch_id_status, "failed", 1))
-
 
         payload = {
             "type": "generate_progress",

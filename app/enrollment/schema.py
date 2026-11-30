@@ -2,10 +2,11 @@ from enum import Enum
 from typing import Optional, Literal
 from pydantic import BaseModel, Field, field_validator, ConfigDict, model_validator
 from werkzeug.datastructures import FileStorage
-from app.core.utils import validate_zip_file
+from app.core.utils import validate_upload_file
 from app.enrollment.utils import is_image_extension
 from app.nin_validation.nin_client import load_nin_client
 from dateutil import parser
+from app.enrollment.extractors import extractors
 
 
 class MaritalStatusEnum(str, Enum):
@@ -28,17 +29,33 @@ class NextOfKin(BaseModel):
     phone_number: str = ""
     address: str = ""
 
+
 class OCRResponse(BaseModel):
-    surname: str = Field(default="", description="Enrollee surname/last name. Empty string if blank.")
-    first_name: str = Field(default="", description="Enrollee first name. Empty string if blank.")
-    other_name: str = Field(default="", description="Enrollee middle/other name. Empty string if blank.")
-    dob: str = Field(default="", description="Date of birth formatted as MM-DD-YYYY. Empty string if unreadable or blank.")
+    surname: str = Field(
+        default="", description="Enrollee surname/last name. Empty string if blank."
+    )
+    first_name: str = Field(
+        default="", description="Enrollee first name. Empty string if blank."
+    )
+    other_name: str = Field(
+        default="", description="Enrollee middle/other name. Empty string if blank."
+    )
+    dob: str = Field(
+        default="",
+        description="Date of birth formatted as MM-DD-YYYY. Empty string if unreadable or blank.",
+    )
     marital_status: Optional[MaritalStatusEnum] = Field(
         default=None, description="Marital status. Null if none selected or blank."
     )
-    address: str = Field(default="", description="Residential home address. Empty string if blank.")
-    gender: Optional[Gender] = Field(default=None, description="Gender (Male or Female). Null if blank.")
-    phone_number: str = Field(default="", description="Phone number digits only. Empty string if blank.")
+    address: str = Field(
+        default="", description="Residential home address. Empty string if blank."
+    )
+    gender: Optional[Gender] = Field(
+        default=None, description="Gender (Male or Female). Null if blank."
+    )
+    phone_number: str = Field(
+        default="", description="Phone number digits only. Empty string if blank."
+    )
     category: str = Field(
         default="",
         description="The category checkbox that is explicitly ticked on the form. Return an empty string if NO checkbox is ticked.",
@@ -47,7 +64,10 @@ class OCRResponse(BaseModel):
         default="",
         description="The occupation checkbox ticked or custom occupation written. Return an empty string if blank or unticked.",
     )
-    nin: str = Field(default="", description="The written National Identity Number. Empty string if blank.")
+    nin: str = Field(
+        default="",
+        description="The written National Identity Number. Empty string if blank.",
+    )
     next_of_kin: Optional[NextOfKin] = None
 
     @field_validator("surname", "first_name", "other_name", mode="after")
@@ -73,7 +93,7 @@ class BatchUploader(BaseModel):
     @field_validator("batch_file")
     @classmethod
     def validate_file(cls, file: FileStorage):
-        return validate_zip_file(file)
+        return validate_upload_file(file, extractors.supported_extensions)
 
 
 class FormPassPortUploader(BaseModel):
